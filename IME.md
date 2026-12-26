@@ -27,3 +27,7 @@ CGO_ENABLED=1 go build -trimpath -tags=jsoniter -ldflags="-s -w -X $conf.Version
 - SQLite 下的 database 和 database_non_full_text 都使用数据库匹配。Bleve 在本机运行，支持中文文件名片段、空格分隔的多个条件，以及目录和文件类型过滤。
 - Meilisearch 需要单独运行服务。请检查 data/config.json 中 meilisearch 的 host、api_key 和 index。容器内的 localhost 指向容器自身。使用专用索引，避免重建时影响其他应用。此版本尊重服务端的分页上限。
 - 索引时每批最多写入 1000 条。单次目录读取向驱动传递两分钟超时，实际中止取决于驱动对上下文取消的支持。个别目录无法读取时，任务继续扫描其他目录，进度中显示首个错误。
+
+## 自动发布
+
+每次推送到 main，GitHub Actions 对该次推送的最新提交运行搜索与中文输入回归测试，编译 Linux AMD64 版本并验证压缩包。测试或打包失败时不会发布。成功后在 [Releases](https://github.com/hala761/openlist/releases) 生成独立版本，编号使用工作流运行序号。前端源码保持初始版本时嵌入 public/dist，源码变化后从 frontend 重新构建并使用 v4.1.10 语言包。

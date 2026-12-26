@@ -1,0 +1,82 @@
+name: OpenList Release
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      CGO_ENABLED: '1'
+      GOFLAGS: -mod=readonly -trimpath -tags=jsoniter
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.25.0'
+          cache-dependency-path: go.sum
+      - name: Test search and database
+        run: go test ./internal/db ./internal/search/... ./internal/fs ./server/handles
+      - name: Test IME handling
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ime" --no-audit --no-fund --ignore-scripts playwright@1.56.1
+          NODE_PATH="$RUNNER_TEMP/ime/node_modules" CHROMIUM="$(command -v google-chrome)" node server/static/ime.test.cjs
+      - name: Use bundled v4.1.10 assets unless frontend sources changed
+        working-directory: frontend
+        env:
+          HUSKY: '0'
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          if [[ "$(git rev-parse HEAD:frontend)" != feab8fe9ff658b8b18ae64dbdd2d7134b319c196 ]]; then
+            curl --retry 3 -fsSL https://github.com/OpenListTeam/OpenList-Frontend/releases/download/v4.1.10/i18n.tar.gz -o i18n.tar.gz
+            echo 'f25ee76ed4d1e270afb2fe0c7d24477ed52a584f0bcc4173acd8fe93524f1d40  i18n.tar.gz' | sha256sum -c -
+            tar --skip-old-files -xzf i18n.tar.gz -C src/lang
+            node scripts/i18n.mjs
+            npx --yes pnpm@9.15.9 install --frozen-lockfile
+            npx --yes pnpm@9.15.9 run build
+            mv ../public/dist "$RUNNER_TEMP/original-dist"
+            mv dist ../public/dist
+            printf v4.1.10 > ../public/dist/VERSION
+          fi
+          test -s ../public/dist/index.html
+      - name: Build and verify Linux AMD64 packages
+        run: |
+          tag="v4.1.10-IME.r$GITHUB_RUN_NUMBER"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          conf=github.com/OpenListTeam/OpenList/v4/internal/conf
+          go build -ldflags="-w -s -X $conf.Version=$tag -X $conf.WebVersion=v4.1.10 -X $conf.GitCommit=${GITHUB_SHA:0:12} -X $conf.BuiltAt=$(date -u +%FT%TZ) -X '$conf.GitAuthor=The OpenList Projects Contributors'" -o openlist .
+          ./openlist version | grep -Fx "Version: $tag"
+          mkdir packages
+          base="packages/OpenList-${tag#v}-linux-amd64"
+          tar czf "$base.tar.gz" openlist LICENSE IME.md frontend/LICENSE
+          zip -q "$base.zip" openlist LICENSE IME.md frontend/LICENSE
+          tar xOf "$base.tar.gz" openlist | cmp - openlist
+          unzip -p "$base.zip" openlist | cmp - openlist
+          cd packages
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+      - name: Publish verified packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" --json targetCommitish,isDraft --jq '.targetCommitish + " " + (.isDraft|tostring)' | grep -Fx "$GITHUB_SHA false"; then
+            echo "Already published $TAG"
+            exit 0
+          fi
+          git log -1 --format='**%s**%n%n提交 %H' > notes.md
+          cat >> notes.md <<'NOTES'
+
+          适用于 Linux AMD64。ZIP 和 TAR.GZ 任选一个，校验文件为 SHA256SUMS.txt。
+          升级前备份程序及 data 目录，保留原配置。首次升级到索引修复版后请完整重建一次索引。
+          已内置中文输入修复。Meilisearch 需要独立服务。详见包内 IME.md。
+          NOTES
+          latest=true
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            latest=false
+          fi
+          gh release create "$TAG" packages/* --target "$GITHUB_SHA" --title "OpenList $TAG" --notes-file notes.md --latest="$latest"
