@@ -1,12 +1,11 @@
 package meilisearch
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
-	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/search/searcher"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/meilisearch/meilisearch-go"
@@ -34,65 +33,56 @@ func init() {
 			SearchableAttributes: []string{"name"},
 		}
 
-		_, err := m.Client.GetIndex(m.IndexUid)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err := m.Client.GetIndexWithContext(ctx, m.IndexUid)
 		if err != nil {
 			var mErr *meilisearch.Error
 			ok := errors.As(err, &mErr)
 			if ok && mErr.MeilisearchApiError.Code == "index_not_found" {
-				task, err := m.Client.CreateIndex(&meilisearch.IndexConfig{
+				task, err := m.Client.CreateIndexWithContext(ctx, &meilisearch.IndexConfig{
 					Uid:        m.IndexUid,
 					PrimaryKey: "id",
 				})
 				if err != nil {
 					return nil, err
 				}
-				forTask, err := m.Client.WaitForTask(task.TaskUID, time.Second)
-				if err != nil {
+				if err := m.wait(ctx, task.TaskUID); err != nil {
 					return nil, err
-				}
-				if forTask.Status != meilisearch.TaskStatusSucceeded {
-					return nil, fmt.Errorf("index creation failed, task status is %s", forTask.Status)
 				}
 			} else {
 				return nil, err
 			}
 		}
-		attributes, err := m.Client.Index(m.IndexUid).GetFilterableAttributes()
+		attributes, err := m.Client.Index(m.IndexUid).GetFilterableAttributesWithContext(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if attributes == nil || !utils.SliceAllContains(*attributes, m.FilterableAttributes...) {
-			_, err = m.Client.Index(m.IndexUid).UpdateFilterableAttributes(&m.FilterableAttributes)
+			task, err := m.Client.Index(m.IndexUid).UpdateFilterableAttributesWithContext(ctx, &m.FilterableAttributes)
+			if err == nil {
+				err = m.wait(ctx, task.TaskUID)
+			}
 			if err != nil {
 				return nil, err
 			}
 		}
 
-		attributes, err = m.Client.Index(m.IndexUid).GetSearchableAttributes()
+		attributes, err = m.Client.Index(m.IndexUid).GetSearchableAttributesWithContext(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if attributes == nil || !utils.SliceAllContains(*attributes, m.SearchableAttributes...) {
-			_, err = m.Client.Index(m.IndexUid).UpdateSearchableAttributes(&m.SearchableAttributes)
+			task, err := m.Client.Index(m.IndexUid).UpdateSearchableAttributesWithContext(ctx, &m.SearchableAttributes)
+			if err == nil {
+				err = m.wait(ctx, task.TaskUID)
+			}
 			if err != nil {
 				return nil, err
 			}
 		}
 
-		pagination, err := m.Client.Index(m.IndexUid).GetPagination()
-		if err != nil {
-			return nil, err
-		}
-		if pagination.MaxTotalHits != int64(model.MaxInt) {
-			_, err := m.Client.Index(m.IndexUid).UpdatePagination(&meilisearch.Pagination{
-				MaxTotalHits: int64(model.MaxInt),
-			})
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		// Initialize and start task queue manager
+		// Respect the server's pagination limit instead of submitting a platform-sized MaxInt.
 		m.taskQueue = NewTaskQueueManager(&m)
 		m.taskQueue.Start()
 

@@ -19,10 +19,8 @@ func Init(indexPath *string) (bleve.Index, error) {
 		indexMapping := bleve.NewIndexMapping()
 		searchNodeMapping := bleve.NewDocumentMapping()
 		searchNodeMapping.AddFieldMappingsAt("is_dir", bleve.NewBooleanFieldMapping())
-		// TODO: appoint analyzer
-		parentFieldMapping := bleve.NewTextFieldMapping()
+		parentFieldMapping := bleve.NewKeywordFieldMapping()
 		searchNodeMapping.AddFieldMappingsAt("parent", parentFieldMapping)
-		// TODO: appoint analyzer
 		nameFieldMapping := bleve.NewKeywordFieldMapping()
 		searchNodeMapping.AddFieldMappingsAt("name", nameFieldMapping)
 		indexMapping.AddDocumentMapping("SearchNode", searchNodeMapping)

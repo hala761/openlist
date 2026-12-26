@@ -2,6 +2,7 @@ package search
 
 import (
 	"strings"
+	"sync/atomic"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/drivers/openlist"
@@ -15,6 +16,10 @@ import (
 )
 
 func Progress() (*model.IndexProgress, error) {
+	if job := current.Load(); job != nil {
+		snapshot := *job.progress.Load()
+		return &snapshot, nil
+	}
 	p := setting.GetStr(conf.IndexProgress)
 	var progress model.IndexProgress
 	err := utils.Json.UnmarshalFromString(p, &progress)
@@ -37,6 +42,8 @@ func WriteProgress(progress *model.IndexProgress) {
 		log.Errorf("save progress error: %+v", err)
 	}
 }
+
+var ignored atomic.Pointer[[]string]
 
 func updateIgnorePaths(customIgnorePaths string) {
 	storages := op.GetAllStorages()
@@ -69,12 +76,17 @@ func updateIgnorePaths(customIgnorePaths string) {
 	if customIgnorePaths != "" {
 		ignorePaths = append(ignorePaths, strings.Split(customIgnorePaths, "\n")...)
 	}
-	conf.SlicesMap[conf.IgnorePaths] = ignorePaths
+	ignored.Store(&ignorePaths)
 }
 
 func isIgnorePath(path string) bool {
-	for _, ignorePath := range conf.SlicesMap[conf.IgnorePaths] {
-		if strings.HasPrefix(path, ignorePath) {
+	paths := ignored.Load()
+	if paths == nil {
+		return false
+	}
+	for _, ignorePath := range *paths {
+		ignorePath = strings.TrimSpace(ignorePath)
+		if ignorePath != "" && utils.IsSubPath(ignorePath, path) {
 			return true
 		}
 	}

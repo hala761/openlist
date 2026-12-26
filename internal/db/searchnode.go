@@ -16,8 +16,8 @@ func whereInParent(parent string) *gorm.DB {
 	if parent == "/" {
 		return db.Where("1 = 1")
 	}
-	return db.Where(fmt.Sprintf("%s LIKE ?", columnName("parent")),
-		fmt.Sprintf("%s/%%", parent)).
+	escaped := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(parent)
+	return db.Where(fmt.Sprintf("%s LIKE ? ESCAPE '!'", columnName("parent")), escaped+"/%").
 		Or(fmt.Sprintf("%s = ?", columnName("parent")), parent)
 }
 
@@ -35,7 +35,7 @@ func DeleteSearchNodesByParent(path string) error {
 	if err != nil {
 		return err
 	}
-	dir, name := stdpath.Split(path)
+	dir, name := stdpath.Dir(path), stdpath.Base(path)
 	return db.Where(fmt.Sprintf("%s = ? AND %s = ?",
 		columnName("parent"), columnName("name")),
 		dir, name).Delete(&model.SearchNode{}).Error

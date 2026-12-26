@@ -41,6 +41,8 @@ func (m *Meilisearch) Config() searcher.Config {
 }
 
 func (m *Meilisearch) Search(ctx context.Context, req model.SearchReq) ([]model.SearchNode, int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	mReq := &meilisearch.SearchRequest{
 		AttributesToSearchOn: m.SearchableAttributes,
 		Page:                 int64(req.Page),
@@ -83,47 +85,28 @@ func (m *Meilisearch) Index(ctx context.Context, node model.SearchNode) error {
 }
 
 func (m *Meilisearch) BatchIndex(ctx context.Context, nodes []model.SearchNode) error {
-	documents, err := utils.SliceConvert(nodes, func(src model.SearchNode) (*searchDocument, error) {
-		parentHash := hashPath(src.Parent)
-		nodePath := path.Join(src.Parent, src.Name)
-		nodePathHash := hashPath(nodePath)
-		parentPaths := utils.GetPathHierarchy(src.Parent)
-		parentPathHashes, err := utils.SliceConvert(parentPaths, func(parentPath string) (string, error) {
-			return hashPath(parentPath), nil
-		})
-		if err != nil {
-			return nil, err
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	tasks, err := m.batchIndexWithTaskUID(ctx, nodes)
+	if err != nil {
+		return err
+	}
+	for _, id := range tasks {
+		if err := m.wait(ctx, id); err != nil {
+			return err
 		}
+	}
+	return nil
+}
 
-		return &searchDocument{
-			ID:               nodePathHash,
-			ParentHash:       parentHash,
-			ParentPathHashes: parentPathHashes,
-			SearchNode:       src,
-		}, nil
-	})
+func (m *Meilisearch) wait(ctx context.Context, id int64) error {
+	task, err := m.Client.WaitForTaskWithContext(ctx, id, 100*time.Millisecond)
 	if err != nil {
 		return err
 	}
-
-	// max up to 10,000 documents per batch to reduce error rate while uploading over the Internet
-	_, err = m.Client.Index(m.IndexUid).AddDocumentsInBatchesWithContext(ctx, documents, 10000)
-	if err != nil {
-		return err
+	if task.Status != meilisearch.TaskStatusSucceeded {
+		return fmt.Errorf("Meilisearch task %d %s: %s", id, task.Status, task.Error.Message)
 	}
-
-	// documents were uploaded and enqueued for indexing, just return early
-	//// Wait for the task to complete and check
-	//forTask, err := m.Client.WaitForTask(task.TaskUID, meilisearch.WaitParams{
-	//	Context:  ctx,
-	//	Interval: time.Millisecond * 50,
-	//})
-	//if err != nil {
-	//	return err
-	//}
-	//if forTask.Status != meilisearch.TaskStatusSucceeded {
-	//	return fmt.Errorf("BatchIndex failed, task status is %s", forTask.Status)
-	//}
 	return nil
 }
 
@@ -217,9 +200,13 @@ func (m *Meilisearch) Release(ctx context.Context) error {
 }
 
 func (m *Meilisearch) Clear(ctx context.Context) error {
-	_, err := m.Client.Index(m.IndexUid).DeleteAllDocumentsWithContext(ctx)
-	// task was enqueued (if succeed), no need to wait
-	return err
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	task, err := m.Client.Index(m.IndexUid).DeleteAllDocumentsWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	return m.wait(ctx, task.TaskUID)
 }
 
 func (m *Meilisearch) getTaskStatus(ctx context.Context, taskUID int64) (meilisearch.TaskStatus, error) {

@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
@@ -12,46 +13,61 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-var instance searcher.Searcher = nil
+// Serialise destructive operations. Searches may continue during traversal,
+// but must not use an engine while it is being cleared or released.
+var (
+	maintenance sync.Mutex
+	engineMu    sync.RWMutex
+	instance    searcher.Searcher
+)
 
-// Init or reset index
 func Init(mode string) error {
-	if instance != nil {
-		// unchanged, do nothing
-		if instance.Config().Name == mode {
-			return nil
-		}
-		err := instance.Release(context.Background())
-		if err != nil {
-			log.Errorf("release instance err: %+v", err)
-		}
-		instance = nil
+	if !maintenance.TryLock() {
+		return errs.BuildIndexIsRunning
 	}
-	if Running() {
-		return fmt.Errorf("index is running")
-	}
-	if mode == "none" {
-		log.Warnf("not enable search")
+	defer maintenance.Unlock()
+	engineMu.RLock()
+	same := instance != nil && instance.Config().Name == mode
+	engineMu.RUnlock()
+	if same {
 		return nil
 	}
-	s, ok := searcher.NewMap[mode]
-	if !ok {
-		return fmt.Errorf("not support index: %s", mode)
+	var next searcher.Searcher
+	if mode != "none" {
+		create, ok := searcher.NewMap[mode]
+		if !ok {
+			return fmt.Errorf("unsupported index: %s", mode)
+		}
+		var err error
+		next, err = create()
+		if err != nil {
+			return fmt.Errorf("initialize %s: %w", mode, err)
+		}
 	}
-	i, err := s()
-	if err != nil {
-		log.Errorf("init searcher error: %+v", err)
-	} else {
-		instance = i
+	engineMu.Lock()
+	defer engineMu.Unlock()
+	old := instance
+	instance = next
+	if old != nil {
+		if err := old.Release(context.Background()); err != nil {
+			log.Errorf("release previous search engine: %v", err)
+		}
 	}
-	return err
+	return nil
 }
 
 func Search(ctx context.Context, req model.SearchReq) ([]model.SearchNode, int64, error) {
+	engineMu.RLock()
+	defer engineMu.RUnlock()
+	if instance == nil {
+		return nil, 0, errs.SearchNotAvailable
+	}
 	return instance.Search(ctx, req)
 }
 
 func Index(ctx context.Context, parent string, obj model.Obj) error {
+	engineMu.RLock()
+	defer engineMu.RUnlock()
 	if instance == nil {
 		return errs.SearchNotAvailable
 	}
@@ -69,12 +85,19 @@ type ObjWithParent struct {
 }
 
 func BatchIndex(ctx context.Context, objs []ObjWithParent) error {
+	engineMu.RLock()
+	defer engineMu.RUnlock()
 	if instance == nil {
 		return errs.SearchNotAvailable
 	}
 	if len(objs) == 0 {
 		return nil
 	}
+	return batchIndex(ctx, objs)
+}
+
+// Caller holds an engine read lock or owns maintenance.
+func batchIndex(ctx context.Context, objs []ObjWithParent) error {
 	var searchNodes []model.SearchNode
 	for i := range objs {
 		searchNodes = append(searchNodes, model.SearchNode{
