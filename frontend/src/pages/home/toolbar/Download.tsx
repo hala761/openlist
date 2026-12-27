@@ -17,7 +17,7 @@ import { FullLoading } from "~/components"
 import { useT, useDownload } from "~/hooks"
 import { getSettingBool, me } from "~/store"
 import { UserMethods } from "~/types"
-import { bus } from "~/utils"
+import { bus, notify } from "~/utils"
 import { CenterIcon } from "./Icon"
 
 export const Download = () => {
@@ -66,7 +66,10 @@ export const PackageDownloadModal = () => {
   const t = useT()
   const handler = (name: string) => {
     if (name === "package_download") {
-      if (!getSettingBool("package_download")) return
+      if (!getSettingBool("package_download")) {
+        notify.warning(t("home.toolbar.package_download_disabled"))
+        return
+      }
       onOpen()
     }
   }

@@ -5,6 +5,13 @@ const host = 'http://127.0.0.1:16526'
 
 async function check(browser, legacy) {
   const page = await browser.newPage()
+  // Emulate an embedded browser that cannot open new tabs.
+  await page.addInitScript(() => {
+    window.open = () => null
+    document.addEventListener('click', event => {
+      if (event.target.closest('a[target="_blank"]')) event.preventDefault()
+    }, true)
+  })
   const scripts = []
   page.on('request', req => {
     if (req.resourceType() === 'script') scripts.push(req.url())
@@ -31,6 +38,25 @@ async function check(browser, legacy) {
   assert.equal((await (await login).json()).code, 200)
   await page.getByText('资料', { exact: true }).first().waitFor()
   console.log(legacy ? 'legacy' : 'modern', 'login and listing OK')
+  const filename = '测试 #1.bin'
+  const verifyDownload = async trigger => {
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 10000 }),
+      trigger()
+    ])
+    assert.equal(download.suggestedFilename(), filename)
+    assert.equal(await download.failure(), null)
+    assert.equal(require('node:fs').readFileSync(await download.path(), 'utf8'), 'content\n')
+  }
+  await page.getByText('资料', { exact: true }).first().click()
+  const file = page.getByText(filename, { exact: true }).first()
+  await file.click({ button: 'right' })
+  await verifyDownload(() => page.getByText('Download', { exact: true }).last().click())
+  await file.click()
+  const button = page.locator('a[download]').filter({ hasText: 'Download' })
+  await button.waitFor()
+  await verifyDownload(() => button.click())
+  console.log(legacy ? 'legacy' : 'modern', 'menu and detail downloads OK')
   await page.close()
 }
 

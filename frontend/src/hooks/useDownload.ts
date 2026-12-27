@@ -1,6 +1,6 @@
 import axios from "axios"
 import { local, password, selectedObjs as _selectedObjs } from "~/store"
-import { fsList, notify, pathBase, pathJoin } from "~/utils"
+import { bus, fsList, notify, pathBase, pathJoin } from "~/utils"
 import { getLinkByDirAndObj, useRouter, useT } from "~/hooks"
 import { useSelectedLink } from "~/hooks"
 import { Obj } from "~/types"
@@ -44,9 +44,20 @@ export const useDownload = () => {
   return {
     batchDownloadSelected: () => {
       const urls = rawLinks(true)
-      urls.forEach((url) => {
-        window.open(url, "_blank")
-      })
+      if (!urls.length && _selectedObjs().some((obj) => obj.is_dir)) {
+        bus.emit("tool", "package_download")
+        return
+      }
+      // Keep the click synchronous. Popup blockers discard window.open downloads.
+      for (const url of urls) {
+        const link = document.createElement("a")
+        link.href = url
+        link.download = ""
+        link.rel = "external"
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+      }
     },
     sendToAria2: async () => {
       const selectedObjs = _selectedObjs()

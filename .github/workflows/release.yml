@@ -60,12 +60,13 @@ jobs:
           unzip -p "$base.zip" openlist | cmp - openlist
           cd packages
           sha256sum *.tar.gz *.zip > SHA256SUMS.txt
-      - name: Verify modern and legacy login and file listing
+      - name: Verify modern and legacy login, file listing and downloads
         run: |
           export OPENLIST_ADDR=127.0.0.1 OPENLIST_HTTP_PORT=16526
           export TEST_PW=$(openssl rand -hex 20)
           data=$(mktemp -d)
           mkdir "$data/files"
+          echo content > "$data/files/测试 #1.bin"
           ./openlist admin set "$TEST_PW" --data "$data" > "$data/init.log" 2>&1
           ./openlist server --data "$data" > "$data/server.log" 2>&1 &
           pid=$!
@@ -88,7 +89,7 @@ jobs:
           cat >> notes.md <<'NOTES'
 
           适用于 Linux AMD64。ZIP 和 TAR.GZ 任选一个，校验文件为 SHA256SUMS.txt。
-          后端同步至 OpenListTeam/OpenList@4df9d8d，保留 v4.1.10 兼容前端。升级前停服并完整备份程序及 data 目录。首次升级到索引修复版后请完整重建一次索引。
+          后端同步至 OpenListTeam/OpenList@4df9d8d，保留 v4.1.10 兼容前端。升级前停服并完整备份程序及 data 目录。更新后请刷新浏览器及 CDN 缓存，确保下载修复生效。
           已内置中文输入修复。Meilisearch 需要独立服务。详见包内 IME.md。
           NOTES
           latest=true

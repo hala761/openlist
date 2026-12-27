@@ -67,7 +67,7 @@ import { Operations } from "~/pages/home/toolbar/operations"
 import "solid-contextmenu/dist/style.css"
 
 const download = (url: string) => {
-  window.open(url, "_blank")
+  window.location.assign(url)
 }
 
 type ListItemProps = {
