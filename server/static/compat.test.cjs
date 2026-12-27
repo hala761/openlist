@@ -12,6 +12,7 @@ async function check(browser, legacy) {
       if (event.target.closest('a[target="_blank"]')) event.preventDefault()
     }, true)
   })
+  page.on("pageerror", err => console.error("Browser error", err.name, err.message.slice(0, 180)))
   const scripts = []
   page.on('request', req => {
     if (req.resourceType() === 'script') scripts.push(req.url())
