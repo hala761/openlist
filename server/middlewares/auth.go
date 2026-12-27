@@ -20,11 +20,10 @@ func Auth(allowDisabledGuest bool) func(c *gin.Context) {
 		if subtle.ConstantTimeCompare([]byte(token), []byte(setting.GetStr(conf.Token))) == 1 {
 			admin, err := op.GetAdmin()
 			if err != nil {
-				common.ErrorResp(c, err, 500)
-				c.Abort()
+				common.ErrorDatabaseOrInternal(c, err)
 				return
 			}
-			common.GinWithValue(c, conf.UserKey, admin)
+			common.GinAppendValues(c, conf.UserKey, admin)
 			log.Debugf("use admin token: %+v", admin)
 			c.Next()
 			return
@@ -32,8 +31,7 @@ func Auth(allowDisabledGuest bool) func(c *gin.Context) {
 		if token == "" {
 			guest, err := op.GetGuest()
 			if err != nil {
-				common.ErrorResp(c, err, 500)
-				c.Abort()
+				common.ErrorDatabaseOrInternal(c, err)
 				return
 			}
 			if !allowDisabledGuest && guest.Disabled {
@@ -41,7 +39,7 @@ func Auth(allowDisabledGuest bool) func(c *gin.Context) {
 				c.Abort()
 				return
 			}
-			common.GinWithValue(c, conf.UserKey, guest)
+			common.GinAppendValues(c, conf.UserKey, guest)
 			log.Debugf("use empty token: %+v", guest)
 			c.Next()
 			return
@@ -54,8 +52,7 @@ func Auth(allowDisabledGuest bool) func(c *gin.Context) {
 		}
 		user, err := op.GetUserByName(userClaims.Username)
 		if err != nil {
-			common.ErrorResp(c, err, 401)
-			c.Abort()
+			common.ErrorUserLookupResp(c, err)
 			return
 		}
 		// validate password timestamp
@@ -69,7 +66,7 @@ func Auth(allowDisabledGuest bool) func(c *gin.Context) {
 			c.Abort()
 			return
 		}
-		common.GinWithValue(c, conf.UserKey, user)
+		common.GinAppendValues(c, conf.UserKey, user)
 		log.Debugf("use login token: %+v", user)
 		c.Next()
 	}
@@ -80,11 +77,10 @@ func Authn(c *gin.Context) {
 	if subtle.ConstantTimeCompare([]byte(token), []byte(setting.GetStr(conf.Token))) == 1 {
 		admin, err := op.GetAdmin()
 		if err != nil {
-			common.ErrorResp(c, err, 500)
-			c.Abort()
+			common.ErrorDatabaseOrInternal(c, err)
 			return
 		}
-		common.GinWithValue(c, conf.UserKey, admin)
+		common.GinAppendValues(c, conf.UserKey, admin)
 		log.Debugf("use admin token: %+v", admin)
 		c.Next()
 		return
@@ -92,11 +88,10 @@ func Authn(c *gin.Context) {
 	if token == "" {
 		guest, err := op.GetGuest()
 		if err != nil {
-			common.ErrorResp(c, err, 500)
-			c.Abort()
+			common.ErrorDatabaseOrInternal(c, err)
 			return
 		}
-		common.GinWithValue(c, conf.UserKey, guest)
+		common.GinAppendValues(c, conf.UserKey, guest)
 		log.Debugf("use empty token: %+v", guest)
 		c.Next()
 		return
@@ -109,8 +104,7 @@ func Authn(c *gin.Context) {
 	}
 	user, err := op.GetUserByName(userClaims.Username)
 	if err != nil {
-		common.ErrorResp(c, err, 401)
-		c.Abort()
+		common.ErrorUserLookupResp(c, err)
 		return
 	}
 	// validate password timestamp
@@ -124,7 +118,7 @@ func Authn(c *gin.Context) {
 		c.Abort()
 		return
 	}
-	common.GinWithValue(c, conf.UserKey, user)
+	common.GinAppendValues(c, conf.UserKey, user)
 	log.Debugf("use login token: %+v", user)
 	c.Next()
 }

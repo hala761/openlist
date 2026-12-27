@@ -28,6 +28,67 @@ func (b *Bleve) Config() searcher.Config {
 }
 
 func (b *Bleve) Search(ctx context.Context, req model.SearchReq) ([]model.SearchNode, int64, error) {
+	reqQuery := buildQuery(req)
+	search := bleve.NewSearchRequest(reqQuery)
+	search.SortBy([]string{"name", "_id"})
+	search.From = (req.Page - 1) * req.PerPage
+	search.Size = req.PerPage
+	search.Fields = []string{"*"}
+	searchResults, err := b.BIndex.SearchInContext(ctx, search)
+	if err != nil {
+		log.Errorf("search error: %+v", err)
+		return nil, 0, err
+	}
+	res, err := utils.SliceConvert(searchResults.Hits, func(src *search2.DocumentMatch) (model.SearchNode, error) {
+		return searchNodeFromHit(src), nil
+	})
+	return res, int64(searchResults.Total), err
+}
+
+const searchBatchSize = 1000
+
+func (b *Bleve) SearchFiltered(ctx context.Context, req model.SearchReq, filter searcher.Filter) ([]model.SearchNode, int64, error) {
+	reqQuery := buildQuery(req)
+	from := int64(req.Page-1) * int64(req.PerPage)
+	to := from + int64(req.PerPage)
+	var (
+		result      []model.SearchNode
+		total       int64
+		searchAfter []string
+	)
+	for {
+		search := bleve.NewSearchRequest(reqQuery)
+		search.SortBy([]string{"name", "_id"})
+		search.Size = searchBatchSize
+		search.Fields = []string{"*"}
+		if searchAfter != nil {
+			search.SetSearchAfter(searchAfter)
+		}
+		searchResults, err := b.BIndex.SearchInContext(ctx, search)
+		if err != nil {
+			log.Errorf("search error: %+v", err)
+			return nil, 0, err
+		}
+		for _, hit := range searchResults.Hits {
+			node := searchNodeFromHit(hit)
+			if !utils.IsSubPath(req.Parent, node.Parent) || filter != nil && !filter(node) {
+				continue
+			}
+			if total >= from && total < to {
+				result = append(result, node)
+			}
+			total++
+		}
+		if len(searchResults.Hits) < searchBatchSize {
+			break
+		}
+		last := searchResults.Hits[len(searchResults.Hits)-1]
+		searchAfter = append(searchAfter[:0], last.Sort...)
+	}
+	return result, total, nil
+}
+
+func buildQuery(req model.SearchReq) query2.Query {
 	var queries []query2.Query
 	// The keyword mapping stores whole names. Match literal fragments, not analyzed words.
 	for _, word := range strings.Fields(req.Keywords) {
@@ -51,26 +112,16 @@ func (b *Bleve) Search(ctx context.Context, req model.SearchReq) ([]model.Search
 		isDirQuery.SetField("is_dir")
 		queries = append(queries, isDirQuery)
 	}
-	reqQuery := bleve.NewConjunctionQuery(queries...)
-	search := bleve.NewSearchRequest(reqQuery)
-	search.SortBy([]string{"name"})
-	search.From = (req.Page - 1) * req.PerPage
-	search.Size = req.PerPage
-	search.Fields = []string{"*"}
-	searchResults, err := b.BIndex.SearchInContext(ctx, search)
-	if err != nil {
-		log.Errorf("search error: %+v", err)
-		return nil, 0, err
+	return bleve.NewConjunctionQuery(queries...)
+}
+
+func searchNodeFromHit(src *search2.DocumentMatch) model.SearchNode {
+	return model.SearchNode{
+		Parent: src.Fields["parent"].(string),
+		Name:   src.Fields["name"].(string),
+		IsDir:  src.Fields["is_dir"].(bool),
+		Size:   int64(src.Fields["size"].(float64)),
 	}
-	res, err := utils.SliceConvert(searchResults.Hits, func(src *search2.DocumentMatch) (model.SearchNode, error) {
-		return model.SearchNode{
-			Parent: src.Fields["parent"].(string),
-			Name:   src.Fields["name"].(string),
-			IsDir:  src.Fields["is_dir"].(bool),
-			Size:   int64(src.Fields["size"].(float64)),
-		}, nil
-	})
-	return res, int64(searchResults.Total), nil
 }
 
 // Pass pointers so Bleve sees (*SearchNode).Type and applies the keyword mapping.

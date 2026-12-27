@@ -15,18 +15,23 @@ import (
 )
 
 func initUser() {
-	admin, err := op.GetAdmin()
-	adminPassword := random.String(8)
-	envpass := os.Getenv("OPENLIST_ADMIN_PASSWORD")
-	if flags.Dev {
-		adminPassword = "admin"
-	} else if len(envpass) > 0 {
-		adminPassword = envpass
-	}
+	initAdmin()
+	initGuest()
+}
+
+func initAdmin() {
+	_, err := op.GetAdmin()
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// The v4.1.10 UI has no setup wizard. Keep console-based provisioning.
+			adminPassword := os.Getenv("OPENLIST_ADMIN_PASSWORD")
+			if flags.Dev {
+				adminPassword = "admin"
+			} else if adminPassword == "" {
+				adminPassword = random.String(20)
+			}
 			salt := random.String(16)
-			admin = &model.User{
+			admin := &model.User{
 				Username: "admin",
 				Salt:     salt,
 				PwdHash:  model.TwoHashPwd(adminPassword, salt),
@@ -47,7 +52,10 @@ func initUser() {
 			utils.Log.Fatalf("[init user] Failed to get admin user: %v", err)
 		}
 	}
-	_, err = op.GetGuest()
+}
+
+func initGuest() {
+	_, err := op.GetGuest()
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			salt := random.String(16)

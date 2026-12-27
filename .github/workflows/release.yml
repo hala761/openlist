@@ -12,17 +12,17 @@ jobs:
     timeout-minutes: 35
     env:
       CGO_ENABLED: '1'
-      GOFLAGS: -mod=readonly -trimpath -tags=jsoniter
+      GOFLAGS: -mod=readonly -trimpath -tags=jsoniter,sqlite_cgo_compat
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.25.0'
+          go-version: '1.27.4'
           cache-dependency-path: go.sum
       - name: Test search and database
-        run: go test ./internal/db ./internal/search/... ./internal/fs ./server/handles
+        run: go test ./internal/db/... ./internal/search/... ./internal/fs/... ./internal/media/... ./internal/transcode/... ./server/handles/... ./server/common/... ./pkg/torrent/...
       - name: Test IME handling
         run: |
           npm install --prefix "$RUNNER_TEMP/ime" --no-audit --no-fund --ignore-scripts playwright@1.56.1
@@ -60,6 +60,22 @@ jobs:
           unzip -p "$base.zip" openlist | cmp - openlist
           cd packages
           sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+      - name: Verify modern and legacy login and file listing
+        run: |
+          export OPENLIST_ADDR=127.0.0.1 OPENLIST_HTTP_PORT=16526
+          export TEST_PW=$(openssl rand -hex 20)
+          data=$(mktemp -d)
+          mkdir "$data/files"
+          ./openlist admin set "$TEST_PW" --data "$data" > "$data/init.log" 2>&1
+          ./openlist server --data "$data" > "$data/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          api=http://127.0.0.1:16526/api
+          curl -fsS --retry 12 --retry-connrefused --retry-delay 1 "$api/public/settings" -o /dev/null
+          token=$(curl -fsS "$api/auth/login" -H 'Content-Type: application/json' --data "$(jq -nc '{username:"admin",password:env.TEST_PW}')" | jq -er .data.token)
+          storage=$(jq -nc --arg root "$data/files" '{mount_path:"/资料",driver:"Local",addition:({root_folder_path:$root}|tojson)}')
+          curl -fsS "$api/admin/storage/create" -H "Authorization: $token" -H 'Content-Type: application/json' --data "$storage" | jq -e '.code == 200'
+          NODE_PATH="$RUNNER_TEMP/ime/node_modules" CHROMIUM="$(command -v google-chrome)" node server/static/compat.test.cjs
       - name: Publish verified packages
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,7 +88,7 @@ jobs:
           cat >> notes.md <<'NOTES'
 
           适用于 Linux AMD64。ZIP 和 TAR.GZ 任选一个，校验文件为 SHA256SUMS.txt。
-          升级前备份程序及 data 目录，保留原配置。首次升级到索引修复版后请完整重建一次索引。
+          后端同步至 OpenListTeam/OpenList@4df9d8d，保留 v4.1.10 兼容前端。升级前停服并完整备份程序及 data 目录。首次升级到索引修复版后请完整重建一次索引。
           已内置中文输入修复。Meilisearch 需要独立服务。详见包内 IME.md。
           NOTES
           latest=true

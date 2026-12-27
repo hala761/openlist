@@ -62,6 +62,12 @@ func StartIndex(paths []string, depth int, rebuild bool) error {
 		return fmt.Errorf("no index paths supplied")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	var previousCount uint64
+	if !rebuild {
+		if progress, err := Progress(); err == nil {
+			previousCount = progress.ObjCount
+		}
+	}
 	job := &indexJob{cancel: cancel}
 	job.progress.Store(&model.IndexProgress{})
 	current.Store(job)
@@ -81,6 +87,9 @@ func StartIndex(paths []string, depth int, rebuild bool) error {
 				log.Errorf("index: %s", result.Error)
 			}
 			now := time.Now()
+			if !rebuild {
+				result.ObjCount = previousCount
+			}
 			result.IsDone = true
 			result.LastDoneTime = &now
 			WriteProgress(&result)
@@ -231,6 +240,9 @@ func Update(ctx context.Context, parent string, objs []model.Obj) {
 		msInstance.EnqueueUpdate(parent, objs)
 		return
 	}
+
+	unlock := lockUpdate(parent)
+	defer unlock()
 
 	nodes, err := instance.Get(ctx, parent)
 	if err != nil {

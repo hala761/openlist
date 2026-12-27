@@ -7,7 +7,6 @@ package webdav // import "golang.org/x/net/webdav"
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,8 +19,10 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/net"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
+	"github.com/pkg/errors"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
@@ -81,10 +82,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status, err = h.handleUnlock(brw, r)
 		case "PROPFIND":
 			status, err = h.handlePropfind(brw, r)
-			// if there is a error for PROPFIND, we should be as an empty folder to the client
-			if err != nil {
-				status = http.StatusNotFound
-			}
 		case "PROPPATCH":
 			status, err = h.handleProppatch(brw, r)
 		}
@@ -118,14 +115,64 @@ func (h *Handler) lock(now time.Time, root string) (token string, status int, er
 	return token, 0, nil
 }
 
+func ifETagConditionsMatch(ctx context.Context, ls LockSystem, name string, conditions []Condition) (bool, error) {
+	var obj model.Obj
+	objLoaded, objMissing := false, false
+	for _, condition := range conditions {
+		if condition.ETag == "" {
+			continue
+		}
+		if !objLoaded {
+			var err error
+			obj, err = fs.Get(ctx, name, &fs.GetArgs{})
+			objLoaded = true
+			if err != nil {
+				if !errs.IsObjectNotFound(err) {
+					return false, err
+				}
+				objMissing = true
+			}
+		}
+		matches := false
+		if !objMissing {
+			etag, err := findETag(ctx, ls, name, obj)
+			if err != nil {
+				return false, err
+			}
+			matches = etag == condition.ETag
+		}
+		if condition.Not {
+			matches = !matches
+		}
+		if !matches {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func positiveTokenConditions(conditions []Condition) []Condition {
+	ret := make([]Condition, 0, len(conditions))
+	for _, condition := range conditions {
+		if condition.Token != "" && !condition.Not {
+			ret = append(ret, condition)
+		}
+	}
+	return ret
+}
+
+func hasNegatedTokenCondition(conditions []Condition) bool {
+	for _, condition := range conditions {
+		if condition.Token != "" && condition.Not {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func(), status int, err error) {
 	hdr := r.Header.Get("If")
 	if hdr == "" {
-		// An empty If header means that the client hasn't previously created locks.
-		// Even if this client doesn't care about locks, we still need to check that
-		// the resources aren't locked by another client, so we create temporary
-		// locks that would conflict with another client's locks. These temporary
-		// locks are unlocked at the end of the HTTP request.
 		now, srcToken, dstToken := time.Now(), "", ""
 		if src != "" {
 			srcToken, status, err = h.lock(now, src)
@@ -142,7 +189,6 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 				return nil, status, err
 			}
 		}
-
 		return func() {
 			if dstToken != "" {
 				h.LockSystem.Unlock(now, dstToken)
@@ -157,7 +203,9 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 	if !ok {
 		return nil, http.StatusBadRequest, errInvalidIfHeader
 	}
-	// ih is a disjunction (OR) of ifLists, so any ifList will do.
+	ctx := r.Context()
+	user, _ := ctx.Value(conf.UserKey).(*model.User)
+	etagMismatch, hasNegatedToken := false, false
 	for _, l := range ih.lists {
 		lsrc := l.resourceTag
 		if lsrc == "" {
@@ -174,8 +222,23 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 			if err != nil {
 				return nil, status, err
 			}
+			if user != nil {
+				lsrc, err = user.JoinPath(lsrc)
+				if err != nil {
+					return nil, http.StatusForbidden, err
+				}
+			}
 		}
-		release, err = h.LockSystem.Confirm(time.Now(), lsrc, dst, l.conditions...)
+		matches, err := ifETagConditionsMatch(ctx, h.LockSystem, lsrc, l.conditions)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+		if !matches {
+			etagMismatch = true
+			continue
+		}
+		hasNegatedToken = hasNegatedToken || hasNegatedTokenCondition(l.conditions)
+		release, err = h.LockSystem.Confirm(time.Now(), lsrc, dst, positiveTokenConditions(l.conditions)...)
 		if err == ErrConfirmationFailed {
 			continue
 		}
@@ -184,10 +247,28 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 		}
 		return release, 0, nil
 	}
-	// Section 10.4.1 says that "If this header is evaluated and all state lists
-	// fail, then the request must fail with a 412 (Precondition Failed) status."
-	// We follow the spec even though the cond_put_corrupt_token test case from
-	// the litmus test warns on seeing a 412 instead of a 423 (Locked).
+	if etagMismatch || !hasNegatedToken {
+		return nil, http.StatusPreconditionFailed, ErrLocked
+	}
+
+	// Litmus expects a corrupt token paired with Not <DAV:no-lock> on an
+	// actively locked resource to report the lock conflict.
+	now := time.Now()
+	for _, name := range []string{src, dst} {
+		if name == "" {
+			continue
+		}
+		token, lockStatus, lockErr := h.lock(now, name)
+		if lockErr == ErrLocked {
+			return nil, lockStatus, lockErr
+		}
+		if lockErr != nil {
+			return nil, lockStatus, lockErr
+		}
+		if unlockErr := h.LockSystem.Unlock(now, token); unlockErr != nil {
+			return nil, http.StatusInternalServerError, unlockErr
+		}
+	}
 	return nil, http.StatusPreconditionFailed, ErrLocked
 }
 
@@ -200,7 +281,7 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request) (status 
 	user := ctx.Value(conf.UserKey).(*model.User)
 	reqPath, err = user.JoinPath(reqPath)
 	if err != nil {
-		return 403, err
+		return http.StatusForbidden, err
 	}
 	allow := "OPTIONS, LOCK, PUT, MKCOL"
 	if fi, err := fs.Get(ctx, reqPath, &fs.GetArgs{}); err == nil {
@@ -211,9 +292,7 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request) (status 
 		}
 	}
 	w.Header().Set("Allow", allow)
-	// http://www.webdav.org/specs/rfc4918.html#dav.compliance.classes
 	w.Header().Set("DAV", "1, 2")
-	// http://msdn.microsoft.com/en-au/library/cc250217.aspx
 	w.Header().Set("MS-Author-Via", "DAV")
 	return 0, nil
 }
@@ -226,13 +305,24 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 	// TODO: check locks for read-only access??
 	ctx := r.Context()
 	user := ctx.Value(conf.UserKey).(*model.User)
+	password, _ := ctx.Value(conf.MetaPassKey).(string)
 	reqPath, err = user.JoinPath(reqPath)
 	if err != nil {
 		return http.StatusForbidden, err
 	}
+	meta, err := op.GetNearestMeta(reqPath)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		return http.StatusInternalServerError, err
+	}
+	if !common.CanAccess(user, meta, reqPath, password) {
+		return http.StatusForbidden, errs.PermissionDenied
+	}
 	fi, err := fs.Get(ctx, reqPath, &fs.GetArgs{})
 	if err != nil {
-		return http.StatusNotFound, err
+		if errs.IsNotFoundError(err) {
+			return http.StatusNotFound, err
+		}
+		return http.StatusInternalServerError, err
 	}
 	if fi.IsDir() {
 		if r.Method == http.MethodHead {
@@ -286,31 +376,53 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 	if err != nil {
 		return status, err
 	}
+	ctx := r.Context()
+	user := ctx.Value(conf.UserKey).(*model.User)
+	if !user.CanRemove() {
+		return http.StatusForbidden, nil
+	}
+	reqPath, err = user.JoinPath(reqPath)
+	if err != nil {
+		return http.StatusForbidden, err
+	}
 	release, status, err := h.confirmLocks(r, reqPath, "")
 	if err != nil {
 		return status, err
 	}
 	defer release()
-
-	ctx := r.Context()
-	user := ctx.Value(conf.UserKey).(*model.User)
-	reqPath, err = user.JoinPath(reqPath)
-	if err != nil {
-		return 403, err
-	}
 	// TODO: return MultiStatus where appropriate.
 
 	// "godoc os RemoveAll" says that "If the path does not exist, RemoveAll
 	// returns nil (no error)." WebDAV semantics are that it should return a
 	// "404 Not Found". We therefore have to Stat before we RemoveAll.
-	if _, err := fs.Get(ctx, reqPath, &fs.GetArgs{}); err != nil {
-		if errs.IsObjectNotFound(err) {
+	parentPath := path.Dir(reqPath)
+	if _, err := fs.List(ctx, parentPath, &fs.ListArgs{Refresh: true, NoLog: true}); err != nil {
+		if errs.IsNotFoundError(err) {
 			return http.StatusNotFound, err
 		}
 		return http.StatusMethodNotAllowed, err
 	}
-	if err := fs.Remove(ctx, reqPath); err != nil {
+	if _, err := fs.Get(ctx, reqPath, &fs.GetArgs{}); err != nil {
+		if errs.IsNotFoundError(err) {
+			return http.StatusNotFound, err
+		}
 		return http.StatusMethodNotAllowed, err
+	}
+	parentMeta, err := op.GetNearestMeta(parentPath)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		return http.StatusInternalServerError, err
+	}
+	if !common.CanWrite(user, parentMeta, parentPath) {
+		return http.StatusForbidden, errs.PermissionDenied
+	}
+	removeErr, transactionErr := removeResourceWithDeadProps(ctx, reqPath, func() error {
+		return fs.Remove(ctx, reqPath)
+	})
+	if removeErr != nil {
+		return http.StatusMethodNotAllowed, removeErr
+	}
+	if transactionErr != nil {
+		return http.StatusInternalServerError, transactionErr
 	}
 	//fs.ClearCache(path.Dir(reqPath))
 	return http.StatusNoContent, nil
@@ -330,11 +442,6 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	if reqPath == "" {
 		return http.StatusMethodNotAllowed, nil
 	}
-	release, status, err := h.confirmLocks(r, reqPath, "")
-	if err != nil {
-		return status, err
-	}
-	defer release()
 	// TODO(rost): Support the If-Match, If-None-Match headers? See bradfitz'
 	// comments in http.checkEtag.
 	ctx := r.Context()
@@ -343,6 +450,11 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	if err != nil {
 		return http.StatusForbidden, err
 	}
+	release, status, err := h.confirmLocks(r, reqPath, "")
+	if err != nil {
+		return status, err
+	}
+	defer release()
 	size := r.ContentLength
 	if size < 0 {
 		sizeStr := r.Header.Get("X-File-Size")
@@ -363,6 +475,51 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	if setting.GetBool(conf.IgnoreSystemFiles) && utils.IsSystemFile(obj.Name) {
 		return http.StatusForbidden, errs.IgnoredSystemFile
 	}
+	parentPath := path.Dir(reqPath)
+	parent, err := fs.Get(ctx, parentPath, &fs.GetArgs{})
+	if err != nil {
+		if errs.IsNotFoundError(err) {
+			return http.StatusConflict, err
+		}
+		return http.StatusInternalServerError, err
+	}
+	if !parent.IsDir() {
+		return http.StatusConflict, errs.NotFolder
+	}
+	parentMeta, err := op.GetNearestMeta(parentPath)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		return http.StatusInternalServerError, err
+	}
+	if !user.CanWriteContent() && !common.CanWriteContentBypassUserPerms(parentMeta, parentPath) {
+		return http.StatusForbidden, errs.PermissionDenied
+	}
+	if !common.CanWrite(user, parentMeta, parentPath) {
+		return http.StatusForbidden, errs.PermissionDenied
+	}
+	fi, err := fs.Get(ctx, reqPath, &fs.GetArgs{})
+	exists := err == nil
+	if err != nil && !errs.IsObjectNotFound(err) {
+		if errs.IsNotFoundError(err) {
+			return http.StatusNotFound, err
+		}
+		return http.StatusInternalServerError, err
+	}
+	var modTime time.Time
+	if exists {
+		if fi.IsDir() {
+			return http.StatusMethodNotAllowed, nil
+		}
+		etag, err := findETag(ctx, h.LockSystem, reqPath, fi)
+		if err != nil {
+			return http.StatusInternalServerError, err
+		}
+		w.Header().Set("Etag", etag)
+		modTime = fi.ModTime()
+	}
+	if done, _ := net.CheckPreconditions(w, r, modTime, exists); done {
+		return 0, nil
+	}
+	w.Header().Del("Etag")
 	fsStream := &stream.FileStream{
 		Obj:      &obj,
 		Reader:   r.Body,
@@ -376,20 +533,30 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 		return http.StatusNotFound, err
 	}
 
-	// TODO(rost): Returning 405 Method Not Allowed might not be appropriate.
 	if err != nil {
-		return http.StatusMethodNotAllowed, err
+		if errors.Is(err, errs.PermissionDenied) {
+			return http.StatusForbidden, err
+		}
+		if errors.Is(err, errs.UploadNotSupported) || errs.IsNotImplementError(err) || errs.IsNotSupportError(err) {
+			return http.StatusMethodNotAllowed, err
+		}
+		return http.StatusInternalServerError, err
 	}
-	fi, err := fs.Get(ctx, reqPath, &fs.GetArgs{})
+	fi, err = fs.Get(ctx, reqPath, &fs.GetArgs{})
 	if err != nil {
-		fi = &obj
+		return http.StatusInternalServerError, err
 	}
 	etag, err := findETag(ctx, h.LockSystem, reqPath, fi)
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
 	w.Header().Set("Etag", etag)
-	return http.StatusCreated, nil
+	if exists {
+		w.WriteHeader(http.StatusNoContent)
+	} else {
+		w.WriteHeader(http.StatusCreated)
+	}
+	return 0, nil
 }
 
 func (h *Handler) handleMkcol(w http.ResponseWriter, r *http.Request) (status int, err error) {
@@ -397,18 +564,17 @@ func (h *Handler) handleMkcol(w http.ResponseWriter, r *http.Request) (status in
 	if err != nil {
 		return status, err
 	}
+	ctx := r.Context()
+	user := ctx.Value(conf.UserKey).(*model.User)
+	reqPath, err = user.JoinPath(reqPath)
+	if err != nil {
+		return http.StatusForbidden, err
+	}
 	release, status, err := h.confirmLocks(r, reqPath, "")
 	if err != nil {
 		return status, err
 	}
 	defer release()
-
-	ctx := r.Context()
-	user := ctx.Value(conf.UserKey).(*model.User)
-	reqPath, err = user.JoinPath(reqPath)
-	if err != nil {
-		return 403, err
-	}
 
 	if r.ContentLength > 0 {
 		return http.StatusUnsupportedMediaType, nil
@@ -418,15 +584,31 @@ func (h *Handler) handleMkcol(w http.ResponseWriter, r *http.Request) (status in
 	//405 (Method Not Allowed) - MKCOL can only be executed on an unmapped URL
 	if _, err := fs.Get(ctx, reqPath, &fs.GetArgs{}); err == nil {
 		return http.StatusMethodNotAllowed, err
+	} else if !errs.IsNotFoundError(err) {
+		return http.StatusInternalServerError, err
 	}
 	// RFC 4918 9.3.1
 	// 409 (Conflict) The server MUST NOT create those intermediate collections automatically.
-	reqDir := path.Dir(reqPath)
-	if _, err := fs.Get(ctx, reqDir, &fs.GetArgs{}); err != nil {
-		if errs.IsObjectNotFound(err) {
+	parentPath := path.Dir(reqPath)
+	parent, err := fs.Get(ctx, parentPath, &fs.GetArgs{})
+	if err != nil {
+		if errs.IsNotFoundError(err) {
 			return http.StatusConflict, err
 		}
-		return http.StatusMethodNotAllowed, err
+		return http.StatusInternalServerError, err
+	}
+	if !parent.IsDir() {
+		return http.StatusConflict, errs.NotFolder
+	}
+	parentMeta, err := op.GetNearestMeta(parentPath)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		return http.StatusInternalServerError, err
+	}
+	if !user.CanWriteContent() && !common.CanWriteContentBypassUserPerms(parentMeta, parentPath) {
+		return http.StatusForbidden, errs.PermissionDenied
+	}
+	if !common.CanWrite(user, parentMeta, parentPath) {
+		return http.StatusForbidden, errs.PermissionDenied
 	}
 	if err := fs.MakeDir(ctx, reqPath); err != nil {
 		if os.IsNotExist(err) {
@@ -471,11 +653,11 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 	user := ctx.Value(conf.UserKey).(*model.User)
 	src, err = user.JoinPath(src)
 	if err != nil {
-		return 403, err
+		return http.StatusForbidden, err
 	}
 	dst, err = user.JoinPath(dst)
 	if err != nil {
-		return 403, err
+		return http.StatusForbidden, err
 	}
 
 	if r.Method == "COPY" {
@@ -501,7 +683,7 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 				return http.StatusBadRequest, errInvalidDepth
 			}
 		}
-		return copyFiles(ctx, src, dst, r.Header.Get("Overwrite") != "F")
+		return copyFiles(ctx, src, dst, r.Header.Get("Overwrite") != "F", depth)
 	}
 
 	release, status, err := h.confirmLocks(r, src, dst)
@@ -572,13 +754,27 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 		}
 		reqPath, err = user.JoinPath(reqPath)
 		if err != nil {
-			return 403, err
+			return http.StatusForbidden, err
+		}
+		meta, err := op.GetNearestMeta(reqPath)
+		if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+			return http.StatusInternalServerError, err
+		}
+		if !common.CanWrite(user, meta, reqPath) {
+			return http.StatusForbidden, errs.PermissionDenied
+		}
+		if _, err := fs.Get(ctx, reqPath, &fs.GetArgs{}); err != nil {
+			if !errs.IsObjectNotFound(err) {
+				return http.StatusInternalServerError, err
+			}
+			created = true
 		}
 		ld = LockDetails{
 			Root:      reqPath,
 			Duration:  duration,
 			OwnerXML:  li.Owner.InnerXML,
 			ZeroDepth: depth == 0,
+			Shared:    li.Shared != nil,
 		}
 		token, err = h.LockSystem.Create(now, ld)
 		if err != nil {
@@ -610,6 +806,10 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 		w.Header().Set("Lock-Token", "<"+token+">")
 	}
 
+	// ld.Root is the storage path; the response's lockroot is the client's URL.
+	obj, err := fs.Get(ctx, ld.Root, &fs.GetArgs{})
+	ld.Root = lockRootHref(h.Prefix, user.BasePath, ld.Root, err == nil && obj.IsDir())
+
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	if created {
 		// This is "w.WriteHeader(http.StatusCreated)" and not "return
@@ -621,6 +821,16 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 	return 0, nil
 }
 
+// lockRootHref maps the storage path a lock is kept under back to the URL path
+// the client sees, like the hrefs PROPFIND writes.
+func lockRootHref(prefix, basePath, root string, isDir bool) string {
+	href := path.Join(prefix, strings.TrimPrefix(root, basePath))
+	if href != "/" && isDir {
+		href += "/"
+	}
+	return (&url.URL{Path: href}).EscapedPath()
+}
+
 func (h *Handler) handleUnlock(w http.ResponseWriter, r *http.Request) (status int, err error) {
 	// http://www.webdav.org/specs/rfc4918.html#HEADER_Lock-Token says that the
 	// Lock-Token value is a Coded-URL. We strip its angle brackets.
@@ -629,6 +839,24 @@ func (h *Handler) handleUnlock(w http.ResponseWriter, r *http.Request) (status i
 		return http.StatusBadRequest, errInvalidLockToken
 	}
 	t = t[1 : len(t)-1]
+
+	reqPath, status, err := h.stripPrefix(r.URL.Path)
+	if err != nil {
+		return status, err
+	}
+	ctx := r.Context()
+	user := ctx.Value(conf.UserKey).(*model.User)
+	reqPath, err = user.JoinPath(reqPath)
+	if err != nil {
+		return http.StatusForbidden, err
+	}
+	meta, err := op.GetNearestMeta(reqPath)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		return http.StatusInternalServerError, err
+	}
+	if !common.CanWrite(user, meta, reqPath) {
+		return http.StatusForbidden, errs.PermissionDenied
+	}
 
 	switch err = h.LockSystem.Unlock(time.Now(), t); err {
 	case nil:
@@ -653,16 +881,24 @@ func (h *Handler) handlePropfind(w http.ResponseWriter, r *http.Request) (status
 	userAgent := r.Header.Get("User-Agent")
 	ctx = context.WithValue(ctx, conf.UserAgentKey, userAgent)
 	user := ctx.Value(conf.UserKey).(*model.User)
+	password, _ := ctx.Value(conf.MetaPassKey).(string)
 	reqPath, err = user.JoinPath(reqPath)
 	if err != nil {
-		return 403, err
+		return http.StatusForbidden, err
+	}
+	meta, err := op.GetNearestMeta(reqPath)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		return http.StatusInternalServerError, err
+	}
+	if !common.CanAccess(user, meta, reqPath, password) {
+		return http.StatusForbidden, errs.PermissionDenied
 	}
 	fi, err := fs.Get(ctx, reqPath, &fs.GetArgs{})
 	if err != nil {
 		if errs.IsNotFoundError(err) {
 			return http.StatusNotFound, err
 		}
-		return http.StatusMethodNotAllowed, err
+		return http.StatusInternalServerError, err
 	}
 	depth := infiniteDepth
 	if hdr := r.Header.Get("Depth"); hdr != "" {
@@ -678,13 +914,13 @@ func (h *Handler) handlePropfind(w http.ResponseWriter, r *http.Request) (status
 
 	mw := multistatusWriter{w: w}
 
-	walkFn := func(reqPath string, info model.Obj, err error) error {
-		if err != nil {
-			return err
+	walkFn := func(currentPath string, info model.Obj, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
 		var pstats []Propstat
 		if pf.Propname != nil {
-			pnames, err := propnames(ctx, h.LockSystem, info)
+			pnames, err := propnames(ctx, currentPath, info)
 			if err != nil {
 				return err
 			}
@@ -694,26 +930,24 @@ func (h *Handler) handlePropfind(w http.ResponseWriter, r *http.Request) (status
 			}
 			pstats = append(pstats, pstat)
 		} else if pf.Allprop != nil {
-			pstats, err = allprop(ctx, h.LockSystem, info, pf.Prop)
+			pstats, walkErr = allprop(ctx, h.LockSystem, currentPath, info, pf.Prop)
 		} else {
-			pstats, err = props(ctx, h.LockSystem, info, pf.Prop)
+			pstats, walkErr = props(ctx, h.LockSystem, currentPath, info, pf.Prop)
 		}
-		if err != nil {
-			return err
+		if walkErr != nil {
+			return walkErr
 		}
-		href := path.Join(h.Prefix, strings.TrimPrefix(reqPath, user.BasePath))
+		href := path.Join(h.Prefix, strings.TrimPrefix(currentPath, user.BasePath))
 		if href != "/" && info.IsDir() {
 			href += "/"
 		}
 		return mw.write(makePropstatResponse(href, pstats))
 	}
 
-	walkErr := walkFS(ctx, depth, reqPath, fi, walkFn)
-	closeErr := mw.close()
-	if walkErr != nil {
+	if walkErr := walkFS(ctx, depth, reqPath, fi, walkFn); walkErr != nil {
 		return http.StatusInternalServerError, walkErr
 	}
-	if closeErr != nil {
+	if closeErr := mw.close(); closeErr != nil {
 		return http.StatusInternalServerError, closeErr
 	}
 	return 0, nil
@@ -724,17 +958,23 @@ func (h *Handler) handleProppatch(w http.ResponseWriter, r *http.Request) (statu
 	if err != nil {
 		return status, err
 	}
+	ctx := r.Context()
+	user := ctx.Value(conf.UserKey).(*model.User)
+	reqPath, err = user.JoinPath(reqPath)
+	if err != nil {
+		return http.StatusForbidden, err
+	}
 	release, status, err := h.confirmLocks(r, reqPath, "")
 	if err != nil {
 		return status, err
 	}
 	defer release()
-
-	ctx := r.Context()
-	user := ctx.Value(conf.UserKey).(*model.User)
-	reqPath, err = user.JoinPath(reqPath)
-	if err != nil {
-		return 403, err
+	meta, err := op.GetNearestMeta(reqPath)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		return http.StatusInternalServerError, err
+	}
+	if !common.CanWrite(user, meta, reqPath) {
+		return http.StatusForbidden, errs.PermissionDenied
 	}
 	if _, err := fs.Get(ctx, reqPath, &fs.GetArgs{}); err != nil {
 		if errs.IsObjectNotFound(err) {

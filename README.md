@@ -1,4 +1,4 @@
-> **OpenList 4.1.10 中文输入修复版** · [编译方法与改动说明](IME.md)
+> **OpenList 4.1.10 兼容版 · 后端同步至 4df9d8d** · [编译方法与改动说明](IME.md)
 
 <div align="center">
   <img style="width: 128px; height: 128px;" src="https://raw.githubusercontent.com/OpenListTeam/Logo/main/logo.svg" alt="logo" />

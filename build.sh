@@ -2,7 +2,7 @@ set -e
 appName="openlist"
 builtAt="$(date +'%F %T %z')"
 gitAuthor="The OpenList Projects Contributors <noreply@openlist.team>"
-gitCommit=$(git log --pretty=format:"%h" -1)
+gitCommit=$(git log --pretty=format:"%h" -1 2>/dev/null || echo "local")
 
 # Set frontend repository, default to OpenListTeam/OpenList-Frontend
 frontendRepo="${FRONTEND_REPO:-OpenListTeam/OpenList-Frontend}"
@@ -25,9 +25,13 @@ elif [ "$1" = "beta" ]; then
   version="beta"
   webVersion="rolling"
 else
-  git tag -d beta || true
   # Always true if there's no tag
   version=$(git describe --abbrev=0 --tags 2>/dev/null || echo "v0.0.0")
+  webVersion="v4.1.10"
+fi
+
+# Use the checked-in compatibility build, including its legacy chunk fix.
+if [ "$useLite" = false ] && [ -z "$FRONTEND_REPO" ]; then
   webVersion="v4.1.10"
 fi
 
@@ -48,7 +52,19 @@ ldflags="\
 -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.WebVersion=$webVersion' \
 "
 
+UseBundledWeb() {
+  if [ "$useLite" = true ] || [ -n "$FRONTEND_REPO" ]; then
+    return 1
+  fi
+  if [ ! -s public/dist/index.html ] || [ "$(cat public/dist/VERSION)" != "$webVersion" ]; then
+    echo "Restore the bundled $webVersion compatibility frontend in public/dist" >&2
+    exit 1
+  fi
+  echo "Using bundled compatibility frontend $webVersion"
+}
+
 FetchWebRolling() {
+  if UseBundledWeb; then return; fi
   pre_release_json=$(eval "curl -fsSL --max-time 2 $githubAuthArgs -H \"Accept: application/vnd.github.v3+json\" \"https://api.github.com/repos/$frontendRepo/releases/tags/rolling\"")
   pre_release_assets=$(echo "$pre_release_json" | jq -r '.assets[].browser_download_url')
   
@@ -62,6 +78,7 @@ FetchWebRolling() {
 }
 
 FetchWebRelease() {
+  if UseBundledWeb; then return; fi
   release_json=$(eval "curl -fsSL --max-time 2 $githubAuthArgs -H \"Accept: application/vnd.github.v3+json\" \"https://api.github.com/repos/$frontendRepo/releases/tags/$webVersion\"")
   release_assets=$(echo "$release_json" | jq -r '.assets[].browser_download_url')
   

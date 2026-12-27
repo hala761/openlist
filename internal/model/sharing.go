@@ -3,7 +3,7 @@ package model
 import "time"
 
 type SharingDB struct {
-	ID          string     `json:"id" gorm:"type:char(12);primaryKey"`
+	ID          string     `json:"id" gorm:"type:varchar(64);primaryKey"`
 	FilesRaw    string     `json:"-" gorm:"type:text"`
 	Expires     *time.Time `json:"expires"`
 	Pwd         string     `json:"pwd"`
@@ -24,10 +24,15 @@ type Sharing struct {
 }
 
 func (s *Sharing) Valid() bool {
+	return s.Usable() && !s.LimitReached()
+}
+
+func (s *SharingDB) LimitReached() bool {
+	return s.MaxAccessed > 0 && s.Accessed >= s.MaxAccessed
+}
+
+func (s *Sharing) Usable() bool {
 	if s.Disabled {
-		return false
-	}
-	if s.MaxAccessed > 0 && s.Accessed >= s.MaxAccessed {
 		return false
 	}
 	if len(s.Files) == 0 {
